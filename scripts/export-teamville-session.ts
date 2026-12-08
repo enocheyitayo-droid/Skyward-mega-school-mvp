@@ -1,0 +1,17 @@
+import {execFileSync} from "node:child_process";
+import {mkdirSync,writeFileSync} from "node:fs";
+import {join} from "node:path";
+import {createClient} from "@supabase/supabase-js";
+import {makeSchoolCsv} from "../src/lib/teamville-school/export";
+import {historicalSchoolSession,schoolPupilColumns,type SchoolPupil,type ArchiveResult} from "../src/lib/teamville-school/model";
+const keys=JSON.parse(execFileSync("cmd.exe",["/d","/s","/c","npx --yes supabase projects api-keys --project-ref bhruwbwvizegjqzrhxab --reveal --output json"],{env:{...process.env,NODE_USE_SYSTEM_CA:"1"},encoding:"utf8",stdio:["ignore","pipe","pipe"]}));
+const secret=keys.find((key:{type:string;api_key:string})=>key.type==="secret")?.api_key;
+if(!secret)throw new Error("School project access unavailable.");
+const client=createClient("https://bhruwbwvizegjqzrhxab.supabase.co",secret,{auth:{persistSession:false,autoRefreshToken:false}});
+const pupils=await client.from("teamville_pupils").select(schoolPupilColumns).eq("historical_session",historicalSchoolSession).order("name");
+const results=await client.from("teamville_result_archive").select("*").eq("session_label",historicalSchoolSession).order("pupil_id").order("export_set");
+if(pupils.error || results.error || pupils.data.length!==91 || results.data.length!==273)throw new Error("Export counts do not match the confirmed historical cohort.");
+const roster=pupils.data as SchoolPupil[],records=results.data as ArchiveResult[];
+mkdirSync("artifacts",{recursive:true});
+for(const kind of ["pupils","results"] as const)writeFileSync(join("artifacts",`Teamville-${kind}-2025-2026.csv`),makeSchoolCsv(roster,records,kind));
+console.log(`Exported ${roster.length} historical pupils and ${records.length} result records. Current register: ${roster.filter(p=>p.enrolment_status==="active").length}; leavers retained: ${roster.filter(p=>p.enrolment_status==="leaver").length}.`);

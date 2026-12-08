@@ -1,0 +1,68 @@
+import {readFileSync} from 'node:fs';
+import {PGlite} from '@electric-sql/pglite';
+import {it,expect} from 'vitest';
+import {parseKobo,validDate,billBalance,type FeeBill,type FeePayment} from '@/lib/teamville-school/operations';
+it('parses money without rounding away kobo and keeps voided payments out of balances',()=>{
+ expect(parseKobo('100.01')).toBe(10001);expect(parseKobo('2.1')).toBe(210);
+ for(const v of ['-1','0','1.001','1e3','Infinity','100000000.01','1,000'])expect(parseKobo(v)).toBeNull();
+ expect(validDate('2026-02-30')).toBeNull();expect(validDate('2026-11-02')).toBe('2026-11-02');
+ const bill={id:'a',amount_kobo:10000,voided_at:null} as FeeBill;
+ expect(billBalance(bill,[{bill_id:'a',amount_kobo:2000,voided_at:null},{bill_id:'a',amount_kobo:1000,voided_at:'date'}] as FeePayment[])).toBe(8000);
+});
+it('enforces teacher writes, review locks, publication, fee balances and private family access in the database',async()=>{
+ const db=new PGlite(),admin='10000000-0000-4000-8000-000000000001',teacher='10000000-0000-4000-8000-000000000002',parent='10000000-0000-4000-8000-000000000003',other='10000000-0000-4000-8000-000000000004';
+ const pupil='20000000-0000-4000-8000-000000000001',unlinked='20000000-0000-4000-8000-000000000002',bill='30000000-0000-4000-8000-000000000001',payment='40000000-0000-4000-8000-000000000001';
+ const act=async(id:string)=>{await db.exec('reset role');await db.query("select set_config('request.jwt.claim.sub',$1,false)",[id]);await db.exec('set role authenticated');};
+ try{
+  await db.exec("create role anon;create role authenticated;create role service_role;create schema auth;create table auth.users(id uuid primary key);create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid$$;grant usage on schema auth to authenticated;");
+  for(const f of ['20261102010000_school_records.sql','20261102090000_session_progression_family_access.sql','20261102140000_school_daily_operations.sql'])await db.exec(readFileSync(new URL(`../supabase/migrations/${f}`,import.meta.url),'utf8'));
+  for(const [id,role] of [[admin,'admin'],[teacher,'teacher'],[parent,'parent'],[other,'teacher']]){await db.query('insert into auth.users values($1)',[id]);await db.query("insert into public.teamville_members(user_id,name,role,password_ready) values($1,'Test user',$2,true)",[id,role]);}
+  await db.query("insert into public.teamville_pupils(id,candidate_key,name,historical_class,historical_session,current_class,current_session,progression_state) values($1,'one','Test child','GRADE 1','2025/2026','Grade 2','2026/2027','advanced'),($2,'two','Other child','GRADE 2','2025/2026','Grade 3','2026/2027','advanced')",[pupil,unlinked]);
+  await db.query("insert into public.teamville_class_access(teacher_id,class_name) values($1,'Grade 2'),($2,'Grade 3')",[teacher,other]);
+  await db.query('insert into public.teamville_guardian_access(user_id,pupil_id,verified_by) values($1,$2,$3)',[parent,pupil,admin]);
+  await act(teacher);
+  const rows=JSON.stringify([{id:pupil,status:'present'}]);
+  await db.query("select public.teamville_save_attendance('Grade 2',current_date,'2026/2027',1,$1::jsonb)",[rows]);
+  await expect(db.query("select public.teamville_save_attendance('Grade 3',current_date,'2026/2027',1,$1::jsonb)",[JSON.stringify([{id:unlinked,status:'present'}])])).rejects.toThrow(/Class access/);
+  await expect(db.query("select public.teamville_save_attendance('Grade 2',current_date,'2026/2027',1,$1::jsonb)",[JSON.stringify([{id:pupil,status:'absent'},{id:unlinked,status:'present'}])])).rejects.toThrow(/Invalid pupil/);
+  expect((await db.query('select status from public.teamville_attendance')).rows).toEqual([{status:'present'}]);
+  await expect(db.query("select public.teamville_save_attendance('Grade 2',current_date+1,'2026/2027',1,$1::jsonb)",[rows])).rejects.toThrow(/Invalid attendance/);
+  const note=(await db.query<{id:string}>("select public.teamville_save_lesson(null,'Grade 2','2026/2027',1,current_date,'English','Reading skills','Read a short passage together.',true) id")).rows[0].id;
+  await expect(db.query("select public.teamville_save_lesson($1,'Grade 2','2026/2027',1,current_date,'English','Reading','Changed after submission',false)",[note])).rejects.toThrow(/not editable/);
+  await expect(db.query("select public.teamville_review_work('lesson',$1,true,'Approved')",[note])).rejects.toThrow(/Administrator/);
+  await act(other);expect((await db.query('select id from public.teamville_lesson_notes')).rows).toHaveLength(0);
+  await act(admin);expect((await db.query('select id from public.teamville_staff_directory')).rows).toHaveLength(16);
+  await db.query("select public.teamville_review_work('lesson',$1,false,'Add learning materials')",[note]);
+  const assessment=(await db.query<{id:string}>("select public.teamville_create_assessment('Grade 2','2026/2027',1,'English','Midterm check','midterm',20) id")).rows[0].id;
+  await act(teacher);
+  await db.query("select public.teamville_save_lesson($1,'Grade 2','2026/2027',1,current_date,'English','Reading skills','Read a passage using picture cards.',true)",[note]);
+  await expect(db.query('select public.teamville_save_scores($1,$2::jsonb,false)',[assessment,JSON.stringify([{id:pupil,score:'20.01'}])])).rejects.toThrow(/maximum/);
+  await db.query('select public.teamville_save_scores($1,$2::jsonb,true)',[assessment,JSON.stringify([{id:pupil,score:'0'}])]);
+  await expect(db.query('select public.teamville_save_scores($1,$2::jsonb,false)',[assessment,JSON.stringify([{id:pupil,score:'10'}])])).rejects.toThrow(/locked/);
+  await act(parent);expect((await db.query('select * from public.teamville_scores')).rows).toHaveLength(0);expect((await db.query('select * from public.teamville_assessments')).rows).toHaveLength(0);expect((await db.query('select * from public.teamville_attendance')).rows).toHaveLength(1);
+  await expect(db.query("select public.teamville_create_assessment('Grade 2','2026/2027',1,'English','Forged assessment','exam',100)")).rejects.toThrow(/Administrator/);
+  await act(admin);await db.query("select public.teamville_review_work('assessment',$1,true,'Checked against the mark book')",[assessment]);
+  await act(parent);expect((await db.query('select score from public.teamville_scores')).rows).toEqual([{score:'0.00'}]);
+  await act(admin);await db.query("select public.teamville_review_work('assessment',$1,false,'Recheck the source mark')",[assessment]);
+  await act(parent);expect((await db.query('select score from public.teamville_scores')).rows).toHaveLength(0);
+  await act(admin);
+  await db.query("select public.teamville_issue_bill($1,$2,'2026/2027',1,'Tuition',100000,current_date)",[bill,pupil]);
+  await db.query("select public.teamville_issue_bill($1,$2,'2026/2027',1,'Tuition',100000,current_date)",[bill,pupil]);
+  expect((await db.query('select id from public.teamville_fee_bills')).rows).toHaveLength(1);
+  await db.query("select public.teamville_record_payment($1,$2,25000,current_date,'cash','PAPER-001')",[payment,bill]);
+  await db.query("select public.teamville_record_payment($1,$2,25000,current_date,'cash','PAPER-001')",[payment,bill]);
+  expect((await db.query('select sum(amount_kobo)::int paid from public.teamville_fee_payments where voided_at is null')).rows).toEqual([{paid:25000}]);
+  await expect(db.query("select public.teamville_record_payment('40000000-0000-4000-8000-000000000002',$1,75001,current_date,'cash','PAPER-002')",[bill])).rejects.toThrow(/exceeds/);
+  await expect(db.query("select public.teamville_void_finance('bill',$1,'Wrong amount')",[bill])).rejects.toThrow(/Void payments/);
+  await act(teacher);expect((await db.query('select id from public.teamville_fee_bills')).rows).toHaveLength(0);expect((await db.query('select id from public.teamville_fee_payments')).rows).toHaveLength(0);
+  await expect(db.query("select public.teamville_record_payment('40000000-0000-4000-8000-000000000003',$1,100,current_date,'cash','FORGED')",[bill])).rejects.toThrow(/Administrator/);
+  await act(parent);expect((await db.query('select id from public.teamville_fee_bills')).rows).toHaveLength(1);expect((await db.query('select id from public.teamville_fee_payments')).rows).toHaveLength(1);expect((await db.query('select id from public.teamville_staff_directory')).rows).toHaveLength(0);
+  await expect(db.query("update public.teamville_fee_payments set amount_kobo=0")).rejects.toThrow(/permission denied/);
+  await act(admin);await db.query("select public.teamville_void_finance('payment',$1,'Duplicate paper receipt')",[payment]);await db.query("select public.teamville_void_finance('bill',$1,'Correct amount needs reissue')",[bill]);
+  const batch='50000000-0000-4000-8000-000000000001';await db.query("select public.teamville_issue_class_bills($1,'Grade 2','2026/2027',2,'Tuition',100000,current_date)",[batch]);await db.query("select public.teamville_issue_class_bills($1,'Grade 2','2026/2027',2,'Tuition',100000,current_date)",[batch]);
+  expect((await db.query('select id from public.teamville_fee_bills where voided_at is null')).rows).toHaveLength(1);
+  expect((await db.query('select id from public.teamville_operation_audit')).rows.length).toBeGreaterThan(8);
+  await db.exec('reset role');await db.query('update public.teamville_members set active=false where user_id=$1',[teacher]);await act(teacher);
+  await expect(db.query("select public.teamville_save_attendance('Grade 2',current_date,'2026/2027',1,$1::jsonb)",[rows])).rejects.toThrow(/Class access/);
+ }finally{await db.close();}
+},60_000);

@@ -1,8 +1,10 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { supabaseConfig } from "@/lib/supabase/config";
+import { schoolProxy } from "@/lib/teamville-school/refresh";
 
 export async function proxy(request: NextRequest) {
+  if(request.nextUrl.pathname==="/school" || request.nextUrl.pathname.startsWith("/school/")) return schoolProxy(request);
   const config = supabaseConfig();
   if (!config) return NextResponse.next();
   let response = NextResponse.next({ request });

@@ -1,0 +1,6 @@
+import { activateTeamville } from "@/lib/teamville/actions";
+
+export default async function Activate({ searchParams }: { searchParams: Promise<{ token?: string; error?: string }> }) {
+  const q = await searchParams, valid = /^[a-f0-9]{64}$/.test(q.token || "");
+  return <main id="main-content" className="tv-login"><span className="tv-eyebrow">Your Teamville invitation</span><h1>Make this account yours.</h1><p>Your role and class are assigned by the head of school. Choose a private password to activate your account.</p>{q.error && <p className="tv-error" role="alert">{q.error}</p>}{valid ? <form className="tv-form" action={activateTeamville}><input type="hidden" name="token" value={q.token}/><label>New password<input type="password" name="password" minLength={12} maxLength={128} autoComplete="new-password" required/></label><label>Confirm password<input type="password" name="confirm_password" minLength={12} maxLength={128} autoComplete="new-password" required/></label><small>Use at least 12 characters. This invitation can be used once and expires in 48 hours.</small><button className="tv-button">Activate staff account</button></form> : <p className="tv-note">Open the complete invitation link from the head of school. If it has expired, request a new invitation.</p>}</main>;
+}
